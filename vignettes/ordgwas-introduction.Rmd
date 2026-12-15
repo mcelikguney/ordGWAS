@@ -1,0 +1,388 @@
+---
+title: "Ordinal GWAS with ordgwas: Permutation and Kinship-Aware Jonckheere-Terpstra Testing"
+author: "Melis Celik Guney"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+    toc_depth: 2
+vignette: >
+  %\VignetteIndexEntry{Ordinal GWAS with ordgwas: Permutation and Kinship-Aware Jonckheere-Terpstra Testing}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "   ",
+  fig.width = 6.5,
+  fig.height = 4.0
+)
+```
+
+## Overview
+
+`ordgwas` implements the tie-corrected Jonckheere--Terpstra (JT) trend test for
+genome-wide association studies (GWAS) of ordinal categorical phenotypes (such
+as disease severity scores, histopathological stages, or agronomic resistance
+grades). It combines two complementary inference engines under a single API:
+
+1. **High-throughput C++/OpenMP two-stage permutation engine (`jt_test()`, `jt_gwas()`):**
+   Streams in-memory matrices, 1-byte `.bin` files, and native 2-bit SNP-major
+   PLINK `.bed` files; handles marker-specific missing genotypes without
+   imputation; retains two-class low-MAF variants; supports equal-weight
+   stratified testing (`strata`); and computes Benjamini--Yekutieli FDR (`p_fdr`)
+   and global-null max-statistic calibration (`p_fwer`) when `screen = 0`.
+2. **Kinship-aware orthogonalized-GRM null calibration extension (`compute_grm()`, `fit_ordinal_logit_null()`, `simulate_ordinal_grm_null()`, `jt_grm_calibrated_test()`, or `jt_gwas(..., K = K)`):**
+   For cohorts with continuous population structure and cryptic relatedness,
+   projects fixed covariates (e.g., top genotype PCs) out of the genetic
+   relationship matrix ($\mathbf{K}_\perp = \mathbf{M}_{\mathbf{X}}\mathbf{K}\mathbf{M}_{\mathbf{X}}$)
+   and calibrates the exact nonparametric JT statistic against shared
+   cumulative-logit GRM null simulations.
+
+```{r load-pkg}
+library(ordgwas)
+set.seed(12052026)
+```
+
+---
+
+## Single-SNP Testing and Vectorized Asymptotic Statistics
+
+We start by simulating a homogeneous cohort of $n = 300$ individuals with a
+4-level ordered phenotype (`none < mild < moderate < severe`) and $M = 40$
+biallelic markers, including:
+
+- **SNP 1:** a planted increasing trend across severity grades,
+- **SNP 2:** a planted decreasing trend,
+- **SNP 3:** a low-MAF two-class variant (only dosages 0 and 1 observed),
+- **SNP 4:** a monomorphic site (excluded automatically),
+- **5% random missing genotypes (`NA`)** distributed across all markers.
+
+```{r sim-homogeneous}
+n <- 300L
+M <- 40L
+grade_levels <- c("none", "mild", "moderate", "severe")
+y_idx <- rep(1:4, length.out = n)
+groups <- ordered(grade_levels[y_idx], levels = grade_levels)
+
+G <- matrix(rbinom(n * M, size = 2L, prob = 0.25), nrow = n, ncol = M)
+G[, 1L] <- rbinom(n, size = 2L, prob = c(0.10, 0.20, 0.35, 0.50)[y_idx])
+G[, 2L] <- rbinom(n, size = 2L, prob = c(0.45, 0.32, 0.20, 0.10)[y_idx])
+G[, 3L] <- pmin(1L, rbinom(n, size = 2L, prob = 0.02)) # 2-class low-MAF SNP
+G[, 4L] <- 0L                                          # monomorphic SNP
+
+# Inject 5% MCAR missing genotypes
+miss_mask <- matrix(runif(n * M) < 0.05, nrow = n, ncol = M)
+G[miss_mask] <- NA_integer_
+G[, 4L] <- 0L
+```
+
+### Single-marker permutation test (`jt_test`)
+
+`jt_test()` computes the exact tie-corrected JT statistic, standardized $Z$,
+trend direction, and shared-missingness permutation $p$-value for one marker:
+
+```{r single-snp}
+res_snp1 <- jt_test(G[, 1L], groups, B = 999L, seed = 42L)
+res_snp2 <- jt_test(G[, 2L], groups, B = 999L, seed = 42L)
+res_mono <- jt_test(G[, 4L], groups, B = 999L, seed = 42L)
+
+data.frame(
+  Marker    = c("SNP1 (increasing)", "SNP2 (decreasing)", "SNP4 (monomorphic)"),
+  J         = c(res_snp1$J, res_snp2$J, res_mono$J),
+  Z         = round(c(res_snp1$z, res_snp2$z, res_mono$z), 3),
+  p_perm    = c(res_snp1$p_perm, res_snp2$p_perm, res_mono$p_perm),
+  Direction = c(res_snp1$direction, res_snp2$direction, res_mono$direction)
+)
+```
+
+### Fast vectorized asymptotic moments (`jt_trend_stats`)
+
+When you only need exact marker-level JT moments (`J`, `exp_J`, `var_J`, `z`,
+`p_asymp`) without running permutations, `jt_trend_stats()` computes them across
+all markers simultaneously via BLAS cross-products:
+
+```{r trend-stats}
+asymp_df <- jt_trend_stats(G, groups)
+head(asymp_df, 6L)
+```
+
+Notice that SNP 3 (two-class low-MAF) has `valid = TRUE`, whereas SNP 4
+(monomorphic) is flagged `valid = FALSE`.
+
+---
+
+## Genome-Wide Scanning: Multiplicity Calibration vs. Exploratory Screening
+
+`jt_gwas()` enforces transparent post-selection multiplicity semantics:
+
+- **`screen = 0` (recommended for formal inference):** Every valid SNP is
+  calibrated under the same shared permutations, yielding Benjamini--Yekutieli
+  adjusted $q$-values (`p_fdr`) valid under arbitrary LD dependence and the
+  global-null max-statistic permutation $p$-value (`p_fwer`).
+- **`screen > 0` (exploratory pre-filter):** Only candidates with $|Z_j| \ge \tau$
+  enter Stage 2 permutation. Because data-dependent pre-screening invalidates
+  unconditional genome-wide multiplicity claims, `jt_gwas()` emits a warning and
+  sets `p_fdr` and `p_fwer` to `NA`.
+
+```{r gwas-screen-vs-full}
+# Full calibration (screen = 0)
+fit_full <- jt_gwas(G, groups, B = 999L, screen = 0, ncores = 1L, seed = 42L, verbose = FALSE)
+print(fit_full)
+
+# Exploratory screening (screen = 2.5)
+fit_scr <- suppressWarnings(
+  jt_gwas(G, groups, B = 999L, screen = 2.5, ncores = 1L, seed = 42L, verbose = FALSE)
+)
+fit_scr$results
+```
+
+---
+
+## Native Binary `.bin` and PLINK `.bed` Streaming
+
+For large datasets, `jt_gwas()` streams genotypes directly from disk in chunks
+without loading the full panel into R memory. Both custom 1-byte `.bin` files
+(`write_geno_bin()` / `read_geno_bin()`) and standard 2-bit SNP-major PLINK 1
+`.bed/.bim/.fam` files (`write_plink_bed()`) produce bit-for-bit identical JT
+statistics and permutation $p$-values:
+
+```{r io-streaming}
+tmp_bin <- tempfile(fileext = ".bin")
+tmp_plink <- tempfile("cohort_")
+
+# 1. Custom 1-byte binary format
+write_geno_bin(G, tmp_bin)
+rt <- read_geno_bin(tmp_bin)
+stopifnot(identical(rt$geno, unname(G)))
+
+# 2. Standard 2-bit SNP-major PLINK 1 format (dosage counts A2 alleles)
+plk <- write_plink_bed(G, tmp_plink, iid = paste0("ID", seq_len(n)),
+                       marker_ids = paste0("rs", seq_len(M)))
+
+fit_bin <- jt_gwas(tmp_bin, groups, B = 299L, screen = 0, ncores = 1L, seed = 42L, verbose = FALSE)
+fit_bed <- jt_gwas(plk$bed, groups, B = 299L, screen = 0, ncores = 1L, seed = 42L, verbose = FALSE)
+fit_mat <- jt_gwas(G,       groups, B = 299L, screen = 0, ncores = 1L, seed = 42L, verbose = FALSE)
+
+data.frame(
+  Backend = c("Matrix", "1-byte .bin", "PLINK .bed"),
+  SNP1_Z  = round(c(fit_mat$results$z[1L], fit_bin$results$z[1L], fit_bed$results$z[1L]), 6),
+  SNP1_p  = c(fit_mat$results$p_perm[1L], fit_bin$results$p_perm[1L], fit_bed$results$p_perm[1L]),
+  MaxDiff_Z = c(
+    0,
+    max(abs(fit_mat$results$z - fit_bin$results$z)),
+    max(abs(fit_mat$results$z - fit_bed$results$z))
+  )
+)
+
+unlink(c(tmp_bin, plk$bed, plk$bim, plk$fam))
+```
+
+Note that PLINK `.bed` decoding counts copies of allele **A2** (`00 -> 0`,
+`01 -> NA`, `10 -> 1`, `11 -> 2`), and `groups` must match the exact individual
+row order of the `.fam` file.
+
+---
+
+## Discrete Population Stratification: Equal-Weight Stratified JT (`strata`)
+
+When a cohort consists of discrete subpopulations differing in both allele
+frequency and phenotype distribution, unrestricted permutation violates
+exchangeability and inflates false positives. Supplying discrete stratum labels
+via `strata` switches both `jt_gwas()` and `jt_test()` to the equal-weight
+stratified JT statistic paired with strictly within-stratum permutations.
+
+```{r discrete-strata}
+set.seed(101L)
+n_s <- 300L
+M_s <- 60L
+anc <- rep(c("PopA", "PopB"), each = n_s / 2L)
+maf_anc <- ifelse(anc == "PopA", 0.08, 0.42)
+
+# Strictly null markers differentiated between PopA and PopB
+G_str <- matrix(rbinom(n_s * M_s, 2L, rep(maf_anc, M_s)), nrow = n_s, ncol = M_s)
+lat_str <- ifelse(anc == "PopB", 1.5, 0.0) + rlogis(n_s)
+y_str <- ordered(cut(lat_str, breaks = c(-Inf, -0.5, 0.8, Inf), labels = c("G1", "G2", "G3")))
+
+fit_unadj <- jt_gwas(G_str, y_str, B = 299L, screen = 0, ncores = 1L, seed = 42L, verbose = FALSE)
+fit_strat <- jt_gwas(G_str, y_str, B = 299L, screen = 0, ncores = 1L, seed = 42L, verbose = FALSE,
+                     strata = anc)
+
+calc_lambda <- function(z) median(z[is.finite(z)]^2) / qchisq(0.5, df = 1)
+
+data.frame(
+  Method    = c("Unadjusted (JT-UN)", "Stratified (JT-STR)"),
+  Lambda_GC = round(c(calc_lambda(fit_unadj$results$z), calc_lambda(fit_strat$results$z)), 3),
+  FPR_005   = round(c(mean(fit_unadj$results$p_perm <= 0.05), mean(fit_strat$results$p_perm <= 0.05)), 3)
+)
+```
+
+For single-marker analysis, `jt_test(G_str[, 1L], y_str, strata = anc, B = 999L)`
+applies the exact same stratified test. Note that the `covar` argument in
+`jt_gwas()` (when `K = NULL`) is an exploratory linear residualization heuristic
+and should not be used in place of `strata` or the GRM extension below.
+
+---
+
+## Kinship-Aware Null Calibration Extension (`ordgwas` GRM Module)
+
+In panels with **continuous ancestry gradients or dense cryptic relatedness**
+(such as crop diversity panels or livestock pedigrees), discrete strata alone
+cannot remove polygenic background correlation. `ordgwas` addresses this with an
+orthogonalized-GRM cumulative-logit null calibration workflow:
+
+1. Build a standardized GRM $\mathbf{K}$ from background markers via `compute_grm()`.
+2. Extract leading principal components $\mathbf{X}$ from $\mathbf{K}$.
+3. Fit the orthogonalized-GRM null model via `fit_ordinal_logit_null()`, which
+   projects $[\mathbf{1}_n, \mathbf{X}]$ out of $\mathbf{K}$
+   ($\mathbf{K}_\perp = \mathbf{M}_{\mathbf{X}}\mathbf{K}\mathbf{M}_{\mathbf{X}}$),
+   estimates $\hat{\sigma}_g^2$ via Haseman--Elston method of moments, and applies
+   Zeger--Liang--Albert conditional scaling.
+4. Calibrate the nonparametric JT statistics across markers using shared null
+   simulations via `jt_grm_calibrated_test()` (or equivalently `jt_gwas(..., K = K, covar = X)`).
+
+### Step-by-step demonstration on a related cohort
+
+```{r grm-demo}
+set.seed(2026L)
+n_k <- 160L
+m_bg <- 150L
+m_test <- 40L
+
+# Continuous ancestry axis generating both background and test markers
+anc_cont <- rnorm(n_k)
+G_bg <- matrix(0L, nrow = n_k, ncol = m_bg)
+for (j in seq_len(m_bg)) {
+  G_bg[, j] <- rbinom(n_k, size = 2L, prob = plogis(-0.6 + 0.75 * anc_cont))
+}
+G_test <- matrix(0L, nrow = n_k, ncol = m_test)
+for (j in seq_len(m_test)) {
+  G_test[, j] <- rbinom(n_k, size = 2L, prob = plogis(-0.6 + 0.75 * anc_cont))
+}
+
+# 1. Compute standardized GRM K and top 5 PCs from background markers
+K <- compute_grm(G_bg) # supports `exclude` for LOCO GRMs
+eig_K <- eigen(K, symmetric = TRUE)
+pcs <- eig_K$vectors[, 1:5, drop = FALSE]
+colnames(pcs) <- paste0("PC", 1:5)
+
+# 2. Simulate an ordinal phenotype with continuous ancestry + polygenic GRM effect + causal SNP 1
+L_k <- eig_K$vectors %*% diag(sqrt(pmax(eig_K$values, 0)))
+u_poly <- as.numeric(L_k %*% rnorm(n_k, sd = sqrt(1.0)))
+g1_std <- as.numeric(scale(G_test[, 1L]))
+lat_k <- 0.7 * anc_cont + u_poly + 0.9 * g1_std + rlogis(n_k)
+y_k <- ordered(cut(lat_k, breaks = c(-Inf, -0.8, 0.8, Inf), labels = c("Low", "Mid", "High")))
+
+# 3. Inspect the orthogonalized cumulative-logit null model
+null_fit <- fit_ordinal_logit_null(y_k, X = pcs, K = K, orth_grm = TRUE)
+cat(sprintf(
+  "Estimated sigma_g^2 = %.3f | mean(diag(K)) = %.3f -> mean(diag(K_perp)) = %.3f\n",
+  null_fit$sigma_g2, mean(diag(K)), null_fit$d_bar
+))
+cat(sprintf(
+  "Max |X^T K_perp| orthogonality check = %.2e\n",
+  max(abs(crossprod(cbind(1, pcs), null_fit$K)))
+))
+
+# 4. Run shared null simulations directly (optional inspection)
+Y_null_preview <- simulate_ordinal_grm_null(null_fit, X = pcs, B = 10L, seed = 42L)
+dim(Y_null_preview)
+```
+
+Now we compare **unadjusted `jt_gwas()` (`JT-UN`)**, **covariate + strata `jt_gwas()` (`JT-CS`)**, and **kinship-aware GRM calibration (`JT-GRM`)** on the 39 null test markers (`SNP 2..40`) and the planted causal marker (`SNP 1`):
+
+```{r grm-compare}
+# Unadjusted permutation JT
+fit_k_un <- jt_gwas(G_test, y_k, B = 299L, screen = 0, ncores = 1L, seed = 42L, verbose = FALSE)
+
+# Exploratory covar + 5 PC-cluster strata
+set.seed(42L)
+pc_cl <- kmeans(scale(pcs), centers = 5L, nstart = 15L)$cluster
+fit_k_cs <- jt_gwas(G_test, y_k, B = 299L, screen = 0, ncores = 1L, seed = 42L, verbose = FALSE,
+                    covar = pcs, strata = pc_cl)
+
+# Kinship-aware GRM calibration (equivalent to jt_grm_calibrated_test(G_test, y_k, K = K, X = pcs, B = 299L))
+fit_k_grm <- jt_gwas(G_test, y_k, B = 299L, seed = 42L, verbose = FALSE,
+                     covar = pcs, K = K)
+print(fit_k_grm)
+
+null_idx <- 2:m_test
+comp_tbl <- data.frame(
+  Method        = c("JT-UN", "JT-CS", "JT-GRM"),
+  Null_LambdaGC = round(c(
+    calc_lambda(fit_k_un$results$z[null_idx]),
+    calc_lambda(fit_k_cs$results$z[null_idx]),
+    calc_lambda(fit_k_grm$results$z_grm_cal[null_idx])
+  ), 3),
+  Null_FPR_005  = round(c(
+    mean(fit_k_un$results$p_perm[null_idx] <= 0.05, na.rm = TRUE),
+    mean(fit_k_cs$results$p_perm[null_idx] <= 0.05, na.rm = TRUE),
+    mean(fit_k_grm$results$p_grm_sim[null_idx] <= 0.05, na.rm = TRUE)
+  ), 3),
+  Causal_SNP1_p = signif(c(
+    fit_k_un$results$p_perm[1L],
+    fit_k_cs$results$p_perm[1L],
+    fit_k_grm$results$p_grm_sim[1L]
+  ), 3)
+)
+comp_tbl
+```
+
+### Visual comparison of null calibration
+
+```{r grm-plot, fig.height=3.8}
+old_par <- par(mfrow = c(1, 2), mar = c(4.2, 4.2, 2.5, 1))
+on.exit(par(old_par), add = TRUE)
+
+# Panel A: Genomic inflation across methods
+barplot(
+  comp_tbl$Null_LambdaGC,
+  names.arg = comp_tbl$Method,
+  col = c("#e41a1c", "#d95f02", "#2c7fb8"),
+  ylab = expression("Null " * lambda[GC]),
+  main = "Null Genomic Inflation"
+)
+abline(h = 1.0, lty = 2, col = "grey30")
+
+# Panel B: Calibrated |Z| profile across the 40 test SNPs (SNP 1 is causal)
+z_abs <- abs(fit_k_grm$results$z_grm_cal)
+cols_pt <- ifelse(seq_len(m_test) == 1L, "#d95f02", "#2c7fb8")
+plot(
+  seq_len(m_test), z_abs,
+  pch = 19, col = cols_pt,
+  xlab = "Test SNP index",
+  ylab = expression("|" * Z[GRM] * "|"),
+  main = "JT-GRM Signal Profile (SNP 1 = Causal)"
+)
+abline(h = qnorm(0.975), lty = 2, col = "grey40")
+```
+
+---
+
+## Practical Guide to Method Selection
+
+| Cohort Structure | Recommended Function & Arguments | Key Output Columns |
+| :--- | :--- | :--- |
+| Homogeneous cohort | `jt_gwas(geno, groups, B = 4999, screen = 0)` | `z`, `p_asymp`, `p_perm`, `p_fdr`, `p_fwer` |
+| Rapid exploratory screen | `jt_gwas(geno, groups, B = 1999, screen = 3.5)` | `z`, `p_perm` (`p_fdr`/`p_fwer` = `NA`) |
+| Discrete subpopulations | `jt_gwas(geno, groups, strata = pop, B = 4999, screen = 0)` | Stratified `z`, `p_perm`, `p_fdr` |
+| Continuous ancestry / dense kinship | `jt_grm_calibrated_test(geno, groups, K = K, X = pcs, B = 299)` or `jt_gwas(geno, groups, K = K, covar = pcs, B = 299)` | `z_grm_cal`, `p_asymp_grm`, `p_grm_sim`, `p_fdr`, `p_fwer_grm` |
+| Single candidate marker | `jt_test(geno_vec, groups, strata = pop, B = 9999)` | `J`, `z`, `p_perm`, `direction` |
+| Asymptotic moments only | `jt_trend_stats(geno, groups, strata = pop)` | `J`, `exp_J`, `var_J`, `z`, `p_asymp` |
+
+### Memory and permutation tips
+
+- **Monte Carlo resolution for BY-FDR:** Because the smallest empirical
+  $p$-value is $1/(B+1)$, set $B$ large enough to resolve the first-rank
+  Benjamini--Yekutieli threshold $q / [M_{\text{valid}} H(M_{\text{valid}})]$
+  when running `screen = 0`.
+- **Memory cap (`max_mem_gb`):** In `jt_gwas(..., screen = 0)`, candidate
+  genotype rows are cached in RAM as 1-byte vectors for Stage 2 permutation.
+  Increase `max_mem_gb` (default `4.0` GB) or use `screen > 0` for exploratory
+  scans on very large cohorts.
+- **Background vs. test markers for GRM:** Whenever feasible, compute `K`
+  (`compute_grm()`) from genome-wide background markers rather than a tiny set
+  of candidate markers to avoid in-sample PC overfitting.
+
+---

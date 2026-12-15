@@ -1,0 +1,40 @@
+Package: ordgwas
+Type: Package
+Title: Permutation- and Kinship-Calibrated Jonckheere-Terpstra GWAS
+Version: 0.1.0
+Authors@R: c(
+    person("Melis", "Celik Guney", email = "celikm@cu.edu.tr",
+           role = c("aut", "cre")),
+    person("Zeynel", "Cebeci", email = "cebeciz@gmail.com",
+           role = "aut")
+  )
+Description: Implements a tie-corrected Jonckheere-Terpstra (JT)
+    <doi:10.1093/biomet/41.1-2.133> trend test for genome-wide association
+    studies (GWAS) of ordinal phenotypes. Supports SNP-specific
+    missing-genotype handling, two-class low-MAF marker retention, chunked
+    2-bit 'PLINK' <doi:10.1086/519795> .bed and 1-byte .bin input via
+    'OpenMP', equal-weight stratified permutation testing, asymptotic and
+    shared-permutation p-values, Benjamini-Yekutieli FDR
+    <doi:10.1214/aos/1013699998> and single-step global-null max-statistic
+    calibration when screening is disabled, and a kinship-aware orthogonalized
+    genetic relationship matrix (GRM) cumulative-logit null calibration
+    extension <doi:10.2307/2531734> with leave-one-chromosome-out support for
+    structured and related cohorts.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.0)
+Imports:
+    MASS,
+    parallel,
+    Rcpp (>= 1.0.0),
+    stats,
+    utils
+LinkingTo: Rcpp
+SystemRequirements: OpenMP
+RoxygenNote: 7.3.2
+Suggests:
+    knitr,
+    rmarkdown,
+    testthat (>= 3.0.0)
+VignetteBuilder: knitr
+Config/testthat/edition: 3
